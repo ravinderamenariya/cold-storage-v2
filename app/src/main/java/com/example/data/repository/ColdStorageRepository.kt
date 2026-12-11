@@ -26,12 +26,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ValueEventListener
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseError
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.cos
@@ -45,7 +53,8 @@ class ColdStorageRepository(
     private val crateDao: CrateDao,
     private val sensorReadingDao: SensorReadingDao,
     private val alertDao: AlertDao,
-    private val coroutineScope: CoroutineScope
+    private val coroutineScope: CoroutineScope,
+    private val firestoreDatabaseId: String = "ai-studio-android-visionx-dbd30b47-125c-4cd8-96e8-88fcfa107542"
 ) {
     // Current connection mode & settings
     private val _connectionMode = MutableStateFlow(ConnectionMode.CLOUD_SYNC)
@@ -54,14 +63,17 @@ class ColdStorageRepository(
     private val _isOnline = MutableStateFlow(true)
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
-    private val _syncStatus = MutableStateFlow("Synced")
+    private val _syncStatus = MutableStateFlow("Connecting to Cloud...")
     val syncStatus: StateFlow<String> = _syncStatus.asStateFlow()
 
-    private val _deviceConnected = MutableStateFlow(true)
+    private val _deviceConnected = MutableStateFlow(false)
     val deviceConnected: StateFlow<Boolean> = _deviceConnected.asStateFlow()
 
     private val _raspberryPiHost = MutableStateFlow("http://10.190.234.170:5000/")
     val raspberryPiHost: StateFlow<String> = _raspberryPiHost.asStateFlow()
+
+    private val _firebaseRtdbUrl = MutableStateFlow("https://gen-lang-client-0457344020-default-rtdb.asia-southeast1.firebasedatabase.app")
+    val firebaseRtdbUrl: StateFlow<String> = _firebaseRtdbUrl.asStateFlow()
 
     // Live Telemetry states (Initialized to unavailable/disconnected until actual API response)
     private val _chamber1 = MutableStateFlow(ChamberData("Chamber 1", 0.0, 12.0, 0.0, 65.0, "Disconnected", false, false, false))
@@ -79,14 +91,64 @@ class ColdStorageRepository(
     private val _gasStatus = MutableStateFlow("Unknown")
     val gasStatus: StateFlow<String> = _gasStatus.asStateFlow()
 
+    private val _ch1GasPpm = MutableStateFlow(0.0)
+    val ch1GasPpm: StateFlow<Double> = _ch1GasPpm.asStateFlow()
+
+    private val _ch2GasPpm = MutableStateFlow(0.0)
+    val ch2GasPpm: StateFlow<Double> = _ch2GasPpm.asStateFlow()
+
     private val _airQuality = MutableStateFlow("Unknown")
     val airQuality: StateFlow<String> = _airQuality.asStateFlow()
+
+    // Live ESP32 (e-create) Dual MQ Sensor states (starts at 0 until live data arrives from Firebase)
+    private val _esp32GasLevel1 = MutableStateFlow(0.0)
+    val esp32GasLevel1: StateFlow<Double> = _esp32GasLevel1.asStateFlow()
+
+    private val _esp32GasLevel2 = MutableStateFlow(0.0)
+    val esp32GasLevel2: StateFlow<Double> = _esp32GasLevel2.asStateFlow()
+
+    private val _esp32Connected = MutableStateFlow(false)
+    val esp32Connected: StateFlow<Boolean> = _esp32Connected.asStateFlow()
+
+    private val _esp32LastUpdated = MutableStateFlow(0L)
+    val esp32LastUpdated: StateFlow<Long> = _esp32LastUpdated.asStateFlow()
+
+    private val _esp32StatusText = MutableStateFlow("Waiting for ESP32 live data...")
+    val esp32StatusText: StateFlow<String> = _esp32StatusText.asStateFlow()
+
+    private val _esp32Sensor1Label = MutableStateFlow("mq1_gas")
+    val esp32Sensor1Label: StateFlow<String> = _esp32Sensor1Label.asStateFlow()
+
+    private val _esp32Sensor2Label = MutableStateFlow("mq2_gas")
+    val esp32Sensor2Label: StateFlow<String> = _esp32Sensor2Label.asStateFlow()
+
+    private val _esp32DetectedPaths = MutableStateFlow("Scanning Firebase Realtime DB...")
+    val esp32DetectedPaths: StateFlow<String> = _esp32DetectedPaths.asStateFlow()
+
+    fun refreshEsp32Now() {
+        coroutineScope.launch(Dispatchers.IO) {
+            _esp32StatusText.value = "Refreshing from Firebase..."
+            pollFirebaseRtdbRest()
+        }
+    }
+
+    fun updateFirebaseRtdbUrl(newUrl: String) {
+        val clean = newUrl.trim().trimEnd('/')
+        if (clean.isBlank() || !clean.startsWith("https://")) return
+        _firebaseRtdbUrl.value = clean
+        stopFirestoreSync()
+        startFirestoreSync()
+        coroutineScope.launch(Dispatchers.IO) {
+            pollFirebaseRtdbRest()
+        }
+    }
 
     private val _powerData = MutableStateFlow(PowerData(solarInputWatts = 0.0, batteryPercent = 0, isCharging = false))
     val powerData: StateFlow<PowerData> = _powerData.asStateFlow()
 
     private val _lastUpdatedTime = MutableStateFlow(System.currentTimeMillis())
     val lastUpdatedTime: StateFlow<Long> = _lastUpdatedTime.asStateFlow()
+
 
     private val _coolingActive = MutableStateFlow(true)
     val coolingActive: StateFlow<Boolean> = _coolingActive.asStateFlow()
@@ -115,8 +177,14 @@ class ColdStorageRepository(
     private val agriMarketService = AgriMarketPriceService(alertDao, coroutineScope)
     val marketProduces: StateFlow<List<IndianAgriProduce>> = agriMarketService.produces
 
+    private val rtdbHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
     private var raspberryPiApi: RaspberryPiApi? = null
     private var simulationStep = 0
+    private var lastSnapshotRecordedMs = 0L
 
     init {
         initRetrofit()
@@ -124,6 +192,7 @@ class ColdStorageRepository(
             seedInitialDatabaseIfEmpty()
             if (_connectionMode.value == ConnectionMode.CLOUD_SYNC) {
                 startFirestoreSync()
+                pollFirebaseRtdbRest()
             }
             startTelemetryLoop()
         }
@@ -176,19 +245,581 @@ class ColdStorageRepository(
     }
 
     private var firestoreListener: ListenerRegistration? = null
+    private var esp32FirestoreListener: ListenerRegistration? = null
+    private var rtdbListener: ValueEventListener? = null
+    private var rtdbRef: com.google.firebase.database.DatabaseReference? = null
+
+    private fun DataSnapshot.asDouble(): Double? {
+        val raw = value ?: return null
+        return when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull()
+            else -> null
+        }
+    }
+
+    private fun DataSnapshot.asBoolean(): Boolean? {
+        val raw = value ?: return null
+        return when (raw) {
+            is Boolean -> raw
+            is Number -> raw.toInt() != 0
+            is String -> raw.equals("true", ignoreCase = true) || raw == "1"
+            else -> null
+        }
+    }
+
+    private fun DataSnapshot.asLong(): Long? {
+        val raw = value ?: return null
+        return when (raw) {
+            is Number -> raw.toLong()
+            is String -> raw.trim().toLongOrNull()
+            else -> null
+        }
+    }
+
+    private fun DataSnapshot.firstDouble(vararg keys: String): Double? {
+        for (k in keys) {
+            val v = child(k).asDouble()
+            if (v != null) return v
+        }
+        return null
+    }
+
+    private fun DataSnapshot.firstBoolean(vararg keys: String): Boolean? {
+        for (k in keys) {
+            val v = child(k).asBoolean()
+            if (v != null) return v
+        }
+        return null
+    }
+
+    private fun JSONObject.optDoubleAny(vararg keys: String): Double? {
+        for (k in keys) {
+            if (!has(k) || isNull(k)) continue
+            val raw = opt(k) ?: continue
+            when (raw) {
+                is Number -> return raw.toDouble()
+                is String -> raw.trim().toDoubleOrNull()?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun JSONObject.optBooleanAny(vararg keys: String): Boolean? {
+        for (k in keys) {
+            if (!has(k) || isNull(k)) continue
+            val raw = opt(k) ?: continue
+            when (raw) {
+                is Boolean -> return raw
+                is Number -> return raw.toInt() != 0
+                is String -> return raw.equals("true", ignoreCase = true) || raw == "1"
+            }
+        }
+        return null
+    }
+
+    private val numberRegex = Regex("-?\\d+(\\.\\d+)?")
+
+    private fun parseFlexibleDouble(raw: Any?): Double? {
+        if (raw == null || raw === JSONObject.NULL) return null
+        return when (raw) {
+            is Number -> raw.toDouble().takeIf { !it.isNaN() && !it.isInfinite() }
+            is String -> {
+                val trimmed = raw.trim()
+                trimmed.toDoubleOrNull()
+                    ?: numberRegex.find(trimmed)?.value?.toDoubleOrNull()
+            }
+            else -> null
+        }
+    }
+
+    private data class DiscoveredGasReading(
+        val path: String,
+        val key: String,
+        val value: Double,
+        val priority: Int
+    )
+
+    private fun isIgnoredKeyForEsp32(keyLower: String): Boolean {
+        val exactIgnored = setOf(
+            "updated_at", "timestamp", "time", "ts", "millis", "uptime", "rssi",
+            "wifi", "ip", "mac", "fan", "fan1", "fan2", "fan1_state", "fan2_state",
+            "fan_status", "cooling", "cooling_active", "relay", "servo", "door",
+            "battery", "battery_percent", "solar", "solar_watts", "solar_power",
+            "lat", "lng", "latitude", "longitude", "id", "code", "threshold", "limit",
+            "alert", "status"
+        )
+        if (keyLower in exactIgnored) return true
+        return keyLower.contains("temp") ||
+            keyLower.contains("hum") ||
+            keyLower.contains("time") ||
+            keyLower.contains("stamp") ||
+            keyLower.contains("updated") ||
+            keyLower.contains("fan") ||
+            keyLower.contains("cool") ||
+            keyLower.contains("batt") ||
+            keyLower.contains("solar") ||
+            keyLower.contains("rssi")
+    }
+
+    private fun esp32KeyPriority(pathLower: String, keyLower: String): Int {
+        val isExplicitEspBranch = pathLower.contains("esp") ||
+            pathLower.contains("creat") ||
+            pathLower.contains("mq") ||
+            pathLower.contains("gas") ||
+            pathLower.contains("sensor")
+        val isGasKey = keyLower.startsWith("mq") ||
+            keyLower.contains("gas") ||
+            keyLower.contains("ppm") ||
+            keyLower.contains("smoke") ||
+            keyLower.contains("nh3") ||
+            keyLower.contains("ammonia") ||
+            keyLower.contains("eth") ||
+            keyLower.contains("co2") ||
+            keyLower.contains("voc") ||
+            keyLower.contains("aqi") ||
+            keyLower.contains("air") ||
+            keyLower.startsWith("sensor") ||
+            keyLower.startsWith("adc") ||
+            keyLower.startsWith("raw") ||
+            keyLower.startsWith("val") ||
+            keyLower.startsWith("reading") ||
+            keyLower.startsWith("level") ||
+            keyLower in setOf("s1", "s2", "g1", "g2", "a0", "a1")
+
+        return when {
+            keyLower in setOf("mq1_gas", "mq2_gas", "mq1", "mq2", "mq135", "mq137", "gas1", "gas2") -> 100
+            isExplicitEspBranch && isGasKey -> 90
+            isGasKey -> 80
+            isExplicitEspBranch -> 60
+            else -> 20
+        }
+    }
+
+    private fun collectEsp32Readings(
+        obj: JSONObject,
+        prefix: String,
+        depth: Int,
+        out: MutableList<DiscoveredGasReading>
+    ) {
+        if (depth > 5) return
+        val piExcludedTopNodes = setOf("raspberry_pi", "pi", "pi_data", "remote_commands", "commands", "live_telemetry")
+
+        val keys = mutableListOf<String>()
+        val iter = obj.keys()
+        while (iter.hasNext()) {
+            keys.add(iter.next())
+        }
+        if (keys.isEmpty()) return
+
+        // If this object looks like Firebase .push() history entries (keys starting with '-'), inspect only latest entry
+        val pushKeys = keys.filter { it.startsWith("-") && obj.optJSONObject(it) != null }.sorted()
+        if (pushKeys.isNotEmpty() && pushKeys.size == keys.size) {
+            val latestKey = pushKeys.last()
+            val latestObj = obj.optJSONObject(latestKey)
+            if (latestObj != null) {
+                collectEsp32Readings(latestObj, "$prefix/$latestKey", depth + 1, out)
+            }
+            return
+        }
+
+        for (key in keys.sorted()) {
+            val keyLower = key.lowercase().trim()
+            if (depth == 0 && keyLower in piExcludedTopNodes) continue
+
+            val childPath = if (prefix.isEmpty()) "/$key" else "$prefix/$key"
+            val raw = obj.opt(key) ?: continue
+            if (raw === JSONObject.NULL) continue
+
+            when (raw) {
+                is JSONObject -> {
+                    collectEsp32Readings(raw, childPath, depth + 1, out)
+                }
+                is org.json.JSONArray -> {
+                    for (i in 0 until min(raw.length(), 4)) {
+                        val v = parseFlexibleDouble(raw.opt(i))
+                        if (v != null && v >= 0.0 && v < 100_000.0 && !isIgnoredKeyForEsp32(keyLower)) {
+                            out.add(
+                                DiscoveredGasReading(
+                                    path = "$childPath[$i]",
+                                    key = "${key}_${i + 1}",
+                                    value = v,
+                                    priority = esp32KeyPriority(childPath.lowercase(), keyLower)
+                                )
+                            )
+                        }
+                    }
+                }
+                else -> {
+                    if (isIgnoredKeyForEsp32(keyLower)) continue
+                    val v = parseFlexibleDouble(raw)
+                    if (v != null && v >= 0.0 && v < 100_000.0) {
+                        out.add(
+                            DiscoveredGasReading(
+                                path = childPath,
+                                key = key,
+                                value = v,
+                                priority = esp32KeyPriority(childPath.lowercase(), keyLower)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun extractEsp32FromJson(root: JSONObject, sourceLabel: String) {
+        val topKeys = mutableListOf<String>()
+        val it = root.keys()
+        while (it.hasNext()) topKeys.add(it.next())
+
+        val discovered = mutableListOf<DiscoveredGasReading>()
+        collectEsp32Readings(root, "", 0, discovered)
+
+        if (discovered.isEmpty()) {
+            val topSummary = if (topKeys.isEmpty()) "empty DB" else topKeys.joinToString(", ")
+            _esp32DetectedPaths.value = "RTDB Nodes: $topSummary (No ESP32 gas key found yet)"
+            if (!_esp32Connected.value) {
+                _esp32StatusText.value = "Waiting for ESP32 • Nodes: $topSummary"
+            }
+            return
+        }
+
+        // Order by highest priority first, then keep deterministic sensor 1 / sensor 2 order
+        val maxPriority = discovered.maxOf { it.priority }
+        val topTier = discovered
+            .filter { it.priority >= max(60, maxPriority - 20) }
+            .ifEmpty { discovered }
+            .sortedWith(
+                compareByDescending<DiscoveredGasReading> { it.priority }
+                    .thenBy {
+                        val kl = it.key.lowercase()
+                        when {
+                            kl.contains("1") || kl.contains("135") || kl.contains("137") || kl == "gas" -> 0
+                            kl.contains("2") || kl.contains("smoke") -> 1
+                            else -> 2
+                        }
+                    }
+                    .thenBy { it.path.lowercase() }
+            )
+
+        val first = topTier.firstOrNull()
+        val second = topTier.drop(1).firstOrNull { it.path != first?.path }
+
+        if (first != null) {
+            _esp32GasLevel1.value = first.value
+            _esp32Sensor1Label.value = first.key
+        }
+        if (second != null) {
+            _esp32GasLevel2.value = second.value
+            _esp32Sensor2Label.value = second.key
+        }
+
+        _esp32Connected.value = true
+        _esp32LastUpdated.value = System.currentTimeMillis()
+        _esp32StatusText.value = "Live via $sourceLabel"
+        _esp32DetectedPaths.value = buildString {
+            append("Detected: ")
+            if (first != null) append("${first.path}=${first.value.toInt()}")
+            if (second != null) append(" • ${second.path}=${second.value.toInt()}")
+        }
+    }
+
+    private fun snapshotToJson(snapshot: DataSnapshot): JSONObject? {
+        if (!snapshot.exists()) return null
+        val obj = JSONObject()
+        for (child in snapshot.children) {
+            val k = child.key ?: continue
+            if (child.hasChildren()) {
+                val sub = snapshotToJson(child)
+                if (sub != null) obj.put(k, sub)
+            } else {
+                val v = child.value
+                if (v != null) obj.put(k, v)
+            }
+        }
+        return obj
+    }
+
+    /**
+     * Direct HTTPS REST fetch from Firebase Realtime Database (.json).
+     * Works reliably even on devices/emulators where SDK WebSocket or App Check stalls.
+     */
+    suspend fun pollFirebaseRtdbRest() {
+        val baseUrl = _firebaseRtdbUrl.value.trimEnd('/')
+        if (!baseUrl.startsWith("https://")) return
+        try {
+            val req = Request.Builder()
+                .url("$baseUrl/.json")
+                .get()
+                .build()
+
+            rtdbHttpClient.newCall(req).execute().use { response ->
+                val code = response.code
+                val bodyStr = response.body?.string()?.trim().orEmpty()
+
+                if (code == 401 || code == 403) {
+                    _syncStatus.value = "RTDB Rules Blocked ($code)"
+                    _esp32StatusText.value = "Set Firebase RTDB Rules to read/write true"
+                    _esp32DetectedPaths.value = "HTTP $code: Realtime DB rules blocked read"
+                    return
+                }
+                if (!response.isSuccessful) {
+                    if (!_deviceConnected.value) _syncStatus.value = "Cloud HTTP $code"
+                    if (!_esp32Connected.value) _esp32StatusText.value = "Cloud HTTP $code"
+                    return
+                }
+                if (bodyStr.isEmpty() || bodyStr == "null" || !bodyStr.startsWith("{")) {
+                    if (!_deviceConnected.value) _syncStatus.value = "Connected • Waiting for Pi"
+                    if (!_esp32Connected.value) {
+                        _esp32StatusText.value = "Firebase DB is empty (no data pushed yet)"
+                        _esp32DetectedPaths.value = "Connected to RTDB • Database is empty"
+                    }
+                    return
+                }
+
+                val root = JSONObject(bodyStr)
+
+                // A) Smart auto-discovery for ESP32 Dual MQ Sensors across ANY node/key in RTDB
+                extractEsp32FromJson(root, "Firebase RTDB")
+
+                // B) Parse Raspberry Pi 5 Telemetry (/raspberry_pi primary + flexible fallbacks)
+                if (_connectionMode.value == ConnectionMode.CLOUD_SYNC) {
+                    val piCandidates = listOfNotNull(
+                        root.optJSONObject("raspberry_pi"),
+                        root.optJSONObject("pi"),
+                        root.optJSONObject("pi_data"),
+                        root.optJSONObject("live_telemetry"),
+                        root.optJSONObject("cold_storage"),
+                        root
+                    )
+                    var parsedPi = false
+                    for (node in piCandidates) {
+                        val nestedC1 = node.optJSONObject("chamber1") ?: node.optJSONObject("ch1")
+                        val nestedC2 = node.optJSONObject("chamber2") ?: node.optJSONObject("ch2")
+                        val nestedOut = node.optJSONObject("outside") ?: node.optJSONObject("ambient")
+
+                        val c1Temp = node.optDoubleAny("ch1_temp", "temp_c1", "temp1", "c1_temp", "temperature1", "temperature", "temp")
+                            ?: nestedC1?.optDoubleAny("temperature", "temp")
+                        val c2Temp = node.optDoubleAny("ch2_temp", "temp_c2", "temp2", "c2_temp", "temperature2")
+                            ?: nestedC2?.optDoubleAny("temperature", "temp")
+                        val c1Hum = node.optDoubleAny("ch1_humidity", "hum1", "c1_humidity", "humidity1", "humidity")
+                            ?: nestedC1?.optDoubleAny("humidity", "hum")
+                        val c2Hum = node.optDoubleAny("ch2_humidity", "hum2", "c2_humidity", "humidity2")
+                            ?: nestedC2?.optDoubleAny("humidity", "hum")
+                        val ambTemp = node.optDoubleAny("ambient_temp", "outside_temp", "temp_c3", "out_temp")
+                            ?: nestedOut?.optDoubleAny("temperature", "temp")
+                        val ambHum = node.optDoubleAny("ambient_humidity", "outside_humidity", "out_humidity")
+                            ?: nestedOut?.optDoubleAny("humidity", "hum")
+
+                        if (c1Temp != null || c2Temp != null || ambTemp != null || c1Hum != null) {
+                            val c1Gas = node.optDoubleAny("ch1_gas_ppm", "ammonia_ppm", "mq137_ppm", "gas1_ppm") ?: 0.0
+                            val c2Gas = node.optDoubleAny("ch2_gas_ppm", "smoke_level", "mq2_ppm", "gas2_ppm") ?: 0.0
+                            val fan1 = node.optBooleanAny("fan1_state", "fan_status", "fans") ?: _fansActive.value
+                            val fan2 = node.optBooleanAny("fan2_state") ?: false
+                            val cooling = node.optBooleanAny("cooling_active", "cooling") ?: _coolingActive.value
+                            val solarW = node.optDoubleAny("solar_watts", "solar_power")
+                            val battPct = node.optDoubleAny("battery_percent", "battery")?.toInt()
+
+                            applyPiTelemetry(
+                                c1Temp = c1Temp ?: _chamber1.value.currentTemp,
+                                c1Hum = c1Hum ?: _chamber1.value.humidity,
+                                c1Gas = c1Gas,
+                                c2Temp = c2Temp ?: _chamber2.value.currentTemp,
+                                c2Hum = c2Hum ?: _chamber2.value.humidity,
+                                c2Gas = c2Gas,
+                                ambTemp = ambTemp ?: _outsideTemp.value,
+                                ambHum = ambHum ?: _outsideHumidity.value,
+                                fan1 = fan1,
+                                fan2 = fan2,
+                                cooling = cooling,
+                                updatedAt = System.currentTimeMillis(),
+                                solarWatts = solarW,
+                                batteryPercent = battPct
+                            )
+                            parsedPi = true
+                            break
+                        }
+                    }
+                    if (!parsedPi && !_deviceConnected.value) {
+                        _syncStatus.value = "Cloud Connected • Waiting for Pi"
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (!_deviceConnected.value) {
+                _syncStatus.value = "Reconnecting to Firebase..."
+            }
+        }
+    }
+
+    private fun patchFirebaseRtdbRest(path: String, payload: Map<String, Any>) {
+        val baseUrl = _firebaseRtdbUrl.value.trimEnd('/')
+        if (!baseUrl.startsWith("https://")) return
+        try {
+            val json = JSONObject(payload).toString()
+            val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())
+            val req = Request.Builder()
+                .url("$baseUrl/$path.json")
+                .patch(body)
+                .build()
+            rtdbHttpClient.newCall(req).execute().close()
+        } catch (_: Exception) {}
+    }
+
+    private fun applyPiTelemetry(
+        c1Temp: Double,
+        c1Hum: Double,
+        c1Gas: Double,
+        c2Temp: Double,
+        c2Hum: Double,
+        c2Gas: Double,
+        ambTemp: Double,
+        ambHum: Double,
+        fan1: Boolean,
+        fan2: Boolean,
+        cooling: Boolean,
+        updatedAt: Long,
+        solarWatts: Double? = null,
+        batteryPercent: Int? = null
+    ) {
+        val now = System.currentTimeMillis()
+        _deviceConnected.value = true
+        _syncStatus.value = "Pi Live (Firebase)"
+        _lastUpdatedTime.value = now
+
+        _chamber1.value = _chamber1.value.copy(
+            currentTemp = c1Temp,
+            humidity = c1Hum,
+            status = if (c1Temp == 0.0 && c1Hum == 0.0) "Unavailable" else if (abs(c1Temp - 12.0) <= 3.0) "Normal" else "Warning",
+            coolingActive = cooling,
+            fanActive = fan1
+        )
+
+        _chamber2.value = _chamber2.value.copy(
+            currentTemp = c2Temp,
+            humidity = c2Hum,
+            status = if (c2Temp == 0.0 && c2Hum == 0.0) "Unavailable" else if (abs(c2Temp - 4.0) <= 3.0) "Normal" else "Warning",
+            coolingActive = cooling,
+            fanActive = fan2
+        )
+
+        _outsideTemp.value = ambTemp
+        _outsideHumidity.value = ambHum
+        _ch1GasPpm.value = c1Gas
+        _ch2GasPpm.value = c2Gas
+        val highGas = c1Gas > 50.0 || c2Gas > 50.0
+        _gasStatus.value = if (highGas) "Elevated" else "Normal"
+        _airQuality.value = if (highGas) "Warning" else "Good"
+        _coolingActive.value = cooling
+        _fansActive.value = fan1 || fan2
+
+        if (solarWatts != null || batteryPercent != null) {
+            _powerData.value = _powerData.value.copy(
+                solarInputWatts = solarWatts ?: _powerData.value.solarInputWatts,
+                batteryPercent = batteryPercent ?: _powerData.value.batteryPercent,
+                isCharging = (solarWatts ?: _powerData.value.solarInputWatts) > 50.0
+            )
+        }
+
+        if (now - lastSnapshotRecordedMs >= 15_000L) {
+            lastSnapshotRecordedMs = now
+            coroutineScope.launch(Dispatchers.IO) {
+                recordSensorSnapshot()
+            }
+        }
+    }
 
     private fun startFirestoreSync() {
-        if (firestoreListener != null) return
+        if (firestoreListener != null || rtdbListener != null) return
+        _syncStatus.value = "Connecting to Cloud..."
+
+        // 1. Firebase Realtime Database Listener (Primary path for ESP32 /esp32 and Pi /raspberry_pi)
         try {
-            val db = FirebaseFirestore.getInstance()
-            _syncStatus.value = "Connecting to Cloud..."
+            val ref = FirebaseDatabase.getInstance(_firebaseRtdbUrl.value).reference
+            val listener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    if (!snapshot.exists()) return
+                    try {
+                        // A) Smart auto-discovery for ESP32 Dual MQ Sensors via SDK push
+                        snapshotToJson(snapshot)?.let { jsonTree ->
+                            extractEsp32FromJson(jsonTree, "Firebase RTDB Live")
+                        }
+
+                        // B) Parse Raspberry Pi 5 Telemetry (/raspberry_pi primary, plus fallbacks)
+                        if (_connectionMode.value == ConnectionMode.CLOUD_SYNC) {
+                            val piNodes = listOf(
+                                snapshot.child("raspberry_pi"),
+                                snapshot.child("pi"),
+                                snapshot.child("cold_storage"),
+                                snapshot
+                            )
+                            for (node in piNodes) {
+                                if (!node.exists()) continue
+                                val c1Temp = node.firstDouble("ch1_temp", "temp_c1", "temp1")
+                                val c2Temp = node.firstDouble("ch2_temp", "temp_c2", "temp2")
+                                if (c1Temp != null || c2Temp != null) {
+                                    applyPiTelemetry(
+                                        c1Temp = c1Temp ?: 0.0,
+                                        c1Hum = node.firstDouble("ch1_humidity", "hum1", "humidity") ?: 0.0,
+                                        c1Gas = node.firstDouble("ch1_gas_ppm", "ammonia_ppm") ?: 0.0,
+                                        c2Temp = c2Temp ?: 0.0,
+                                        c2Hum = node.firstDouble("ch2_humidity", "hum2") ?: 0.0,
+                                        c2Gas = node.firstDouble("ch2_gas_ppm", "smoke_level") ?: 0.0,
+                                        ambTemp = node.firstDouble("ambient_temp", "outside_temp", "temp_c3") ?: 0.0,
+                                        ambHum = node.firstDouble("ambient_humidity", "outside_humidity") ?: 0.0,
+                                        fan1 = node.firstBoolean("fan1_state", "fan_status") ?: true,
+                                        fan2 = node.firstBoolean("fan2_state") ?: false,
+                                        cooling = node.firstBoolean("cooling_active") ?: true,
+                                        updatedAt = node.child("updated_at").asLong() ?: System.currentTimeMillis()
+                                    )
+                                    break
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                override fun onCancelled(error: DatabaseError) {
+                    _esp32StatusText.value = "RTDB Error: ${error.message}"
+                }
+            }
+            rtdbRef = ref
+            rtdbListener = listener
+            ref.addValueEventListener(listener)
+        } catch (e: Exception) {
+            _esp32StatusText.value = "RTDB Init Error: ${e.localizedMessage ?: "Check URL"}"
+        }
+
+        // 2. Named Firebase Firestore Listener (Enterprise DB provisioned by AI Studio)
+        try {
+            val db = FirebaseFirestore.getInstance(firestoreDatabaseId)
+
+            esp32FirestoreListener = db.collection("cold_storage")
+                .document("esp32_gas")
+                .addSnapshotListener { snap, _ ->
+                    if (snap != null && snap.exists()) {
+                        val g1 = (snap.get("mq1_gas") as? Number)?.toDouble()
+                            ?: (snap.get("gas1") as? Number)?.toDouble()
+                            ?: (snap.get("gas_level") as? Number)?.toDouble()
+                        val g2 = (snap.get("mq2_gas") as? Number)?.toDouble()
+                            ?: (snap.get("gas2") as? Number)?.toDouble()
+                        if (g1 != null || g2 != null) {
+                            if (g1 != null) _esp32GasLevel1.value = g1
+                            if (g2 != null) _esp32GasLevel2.value = g2
+                            _esp32Connected.value = true
+                            _esp32LastUpdated.value = System.currentTimeMillis()
+                            _esp32StatusText.value = "Live via Firebase Firestore"
+                        }
+                    }
+                }
+
             firestoreListener = db.collection("cold_storage")
                 .document("live_telemetry")
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
-                        if (_connectionMode.value == ConnectionMode.CLOUD_SYNC) {
-                            _deviceConnected.value = false
-                            _syncStatus.value = "Cloud Sync Error"
+                        if (_connectionMode.value == ConnectionMode.CLOUD_SYNC && !_deviceConnected.value) {
+                            _syncStatus.value = "Cloud Sync Waiting"
                         }
                         return@addSnapshotListener
                     }
@@ -208,49 +839,40 @@ class ColdStorageRepository(
                             val cooling = snapshot.getBoolean("cooling_active") ?: true
                             val updatedAt = (snapshot.get("updated_at") as? Number)?.toLong() ?: System.currentTimeMillis()
 
-                            val now = System.currentTimeMillis()
-                            val isRecent = abs(now - updatedAt) < 45_000 // Last seen within 45s is live
-                            _deviceConnected.value = isRecent
-                            _syncStatus.value = if (isRecent) "Cloud Live" else "Cloud (Pi Idle)"
-                            _lastUpdatedTime.value = updatedAt
-
-                            _chamber1.value = _chamber1.value.copy(
-                                currentTemp = c1Temp,
-                                humidity = c1Hum,
-                                status = if (c1Temp == 0.0) "Unavailable" else if (abs(c1Temp - 12.0) <= 2.0) "Normal" else "Warning",
-                                coolingActive = cooling,
-                                fanActive = fan1
+                            applyPiTelemetry(
+                                c1Temp = c1Temp,
+                                c1Hum = c1Hum,
+                                c1Gas = c1Gas,
+                                c2Temp = c2Temp,
+                                c2Hum = c2Hum,
+                                c2Gas = c2Gas,
+                                ambTemp = ambTemp,
+                                ambHum = ambHum,
+                                fan1 = fan1,
+                                fan2 = fan2,
+                                cooling = cooling,
+                                updatedAt = updatedAt
                             )
-
-                            _chamber2.value = _chamber2.value.copy(
-                                currentTemp = c2Temp,
-                                humidity = c2Hum,
-                                status = if (c2Temp == 0.0) "Unavailable" else if (abs(c2Temp - 4.0) <= 2.0) "Normal" else "Warning",
-                                coolingActive = cooling,
-                                fanActive = fan2
-                            )
-
-                            _outsideTemp.value = ambTemp
-                            _outsideHumidity.value = ambHum
-                            _gasStatus.value = if (c1Gas > 50.0 || c2Gas > 50.0) "Elevated" else "Normal"
-                            _coolingActive.value = cooling
-                            _fansActive.value = fan1 || fan2
-
-                            coroutineScope.launch(Dispatchers.IO) {
-                                recordSensorSnapshot()
-                            }
                         } catch (_: Exception) {}
                     }
                 }
         } catch (_: Exception) {
-            _deviceConnected.value = false
-            _syncStatus.value = "Cloud Unavailable"
+            if (!_deviceConnected.value) {
+                _syncStatus.value = "Cloud Ready (RTDB)"
+            }
         }
     }
 
     private fun stopFirestoreSync() {
         firestoreListener?.remove()
         firestoreListener = null
+        esp32FirestoreListener?.remove()
+        esp32FirestoreListener = null
+        rtdbListener?.let { listener ->
+            rtdbRef?.removeEventListener(listener)
+        }
+        rtdbListener = null
+        rtdbRef = null
     }
 
     fun setConnectionMode(mode: ConnectionMode) {
@@ -291,8 +913,14 @@ class ColdStorageRepository(
     suspend fun triggerManualSync() {
         if (!_isOnline.value) return
         _syncStatus.value = "Syncing..."
-        delay(1200)
-        _syncStatus.value = "Synced"
+        if (_connectionMode.value == ConnectionMode.CLOUD_SYNC) {
+            pollFirebaseRtdbRest()
+        } else if (_connectionMode.value == ConnectionMode.RASPBERRY_PI) {
+            pollRaspberryPi()
+        } else {
+            delay(500)
+            _syncStatus.value = "Synced"
+        }
     }
 
     fun toggleCooling(enabled: Boolean) {
@@ -311,10 +939,17 @@ class ColdStorageRepository(
             }
         } else if (_connectionMode.value == ConnectionMode.CLOUD_SYNC) {
             coroutineScope.launch(Dispatchers.IO) {
+                val cmd = mapOf<String, Any>("cooling_active" to enabled, "updated_at" to System.currentTimeMillis())
+                patchFirebaseRtdbRest("remote_commands", cmd)
                 try {
-                    FirebaseFirestore.getInstance().collection("cold_storage")
+                    FirebaseDatabase.getInstance(_firebaseRtdbUrl.value).reference
+                        .child("remote_commands")
+                        .updateChildren(cmd)
+                } catch (_: Exception) {}
+                try {
+                    FirebaseFirestore.getInstance(firestoreDatabaseId).collection("cold_storage")
                         .document("remote_commands")
-                        .set(mapOf("cooling_active" to enabled, "updated_at" to System.currentTimeMillis()), SetOptions.merge())
+                        .set(cmd, SetOptions.merge())
                 } catch (_: Exception) {}
             }
         }
@@ -336,17 +971,25 @@ class ColdStorageRepository(
             }
         } else if (_connectionMode.value == ConnectionMode.CLOUD_SYNC) {
             coroutineScope.launch(Dispatchers.IO) {
+                val cmd = mapOf<String, Any>("fan1_state" to enabled, "fan2_state" to enabled, "updated_at" to System.currentTimeMillis())
+                patchFirebaseRtdbRest("remote_commands", cmd)
                 try {
-                    FirebaseFirestore.getInstance().collection("cold_storage")
+                    FirebaseDatabase.getInstance(_firebaseRtdbUrl.value).reference
+                        .child("remote_commands")
+                        .updateChildren(cmd)
+                } catch (_: Exception) {}
+                try {
+                    FirebaseFirestore.getInstance(firestoreDatabaseId).collection("cold_storage")
                         .document("remote_commands")
-                        .set(mapOf("fan1_state" to enabled, "fan2_state" to enabled, "updated_at" to System.currentTimeMillis()), SetOptions.merge())
+                        .set(cmd, SetOptions.merge())
                 } catch (_: Exception) {}
             }
         }
     }
 
+
     /**
-     * Continuous background loop that updates live telemetry every 3 seconds.
+     * Continuous background loop that updates live telemetry every 2.5 seconds.
      */
     private suspend fun startTelemetryLoop() {
         while (coroutineScope.isActive) {
@@ -355,20 +998,25 @@ class ColdStorageRepository(
                     ConnectionMode.DEMO -> {
                         _deviceConnected.value = true
                         simulateTelemetryTick()
+                        pollFirebaseRtdbRest()
                     }
                     ConnectionMode.RASPBERRY_PI -> {
                         pollRaspberryPi()
+                        pollFirebaseRtdbRest()
                     }
                     ConnectionMode.CLOUD_SYNC -> {
-                        if (firestoreListener == null) {
+                        if (firestoreListener == null && rtdbListener == null) {
                             startFirestoreSync()
                         }
+                        pollFirebaseRtdbRest()
                     }
                 }
             } catch (_: Exception) {
-                _deviceConnected.value = false
+                if (_connectionMode.value != ConnectionMode.CLOUD_SYNC) {
+                    _deviceConnected.value = false
+                }
             }
-            delay(3000)
+            delay(2500)
         }
     }
 

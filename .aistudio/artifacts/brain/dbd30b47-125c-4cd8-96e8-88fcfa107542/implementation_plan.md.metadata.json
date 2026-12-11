@@ -1,6 +1,0 @@
-{
-  "summary":  "Implementation plan for enabling global cloud sync via Firebase Firestore for GREENCOLD Smart Cold Storage. Allows Raspberry Pi to stream live sensor telemetry to Firestore REST/SDK and enables anyone with the app or web preview to view real-time temperatures, gas levels, and alerts from anywhere in the world.",
-  "updatedAt":  "2026-11-01T08:22:35.451280118Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}

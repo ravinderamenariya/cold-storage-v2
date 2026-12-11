@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Mic
@@ -70,6 +71,14 @@ sealed class NavItem(
         Icons.Outlined.Mic,
         "nav_item_voice"
     )
+    object ECreate : NavItem(
+        AppDestination.E_CREATE,
+        "nav_e_create",
+        "e-create",
+        Icons.Filled.DeveloperBoard,
+        Icons.Filled.DeveloperBoard,
+        "nav_item_e_create"
+    )
     object Alerts : NavItem(
         AppDestination.ALERTS,
         "nav_alerts",
@@ -105,7 +114,7 @@ fun VisionXBottomNavBar(
     val items = listOf(
         NavItem.Home,
         NavItem.Crates,
-        NavItem.Voice,
+        NavItem.ECreate,
         NavItem.Alerts,
         NavItem.More
     )
@@ -125,7 +134,7 @@ fun VisionXBottomNavBar(
                 val isSelected = when (item) {
                     NavItem.Home -> currentScreen == AppDestination.HOME
                     NavItem.Crates -> currentScreen in listOf(AppDestination.CRATES, AppDestination.ADD_CRATE, AppDestination.CRATE_DETAIL)
-                    NavItem.Voice -> currentScreen == AppDestination.VOICE_ASSISTANT
+                    NavItem.ECreate -> currentScreen == AppDestination.E_CREATE
                     NavItem.Alerts -> currentScreen == AppDestination.ALERTS
                     NavItem.More -> currentScreen in listOf(
                         AppDestination.SETTINGS,
@@ -135,6 +144,7 @@ fun VisionXBottomNavBar(
                         AppDestination.HISTORY,
                         AppDestination.PI_GUIDE
                     )
+                    else -> false
                 }
 
                 val title = AppTranslations.get(item.translationKey, language)

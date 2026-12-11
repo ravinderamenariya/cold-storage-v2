@@ -38,7 +38,8 @@ enum class AppDestination(val route: String, val label: String) {
     SOLAR_POWER("solar_power", "Solar & Power"),
     AI_PREDICTION("ai_prediction", "AI Prediction"),
     SETTINGS("settings", "Settings"),
-    PI_GUIDE("pi_guide", "Pi & DB Guide")
+    PI_GUIDE("pi_guide", "Pi & DB Guide"),
+    E_CREATE("e_create", "e-create")
 }
 
 data class AuthUser(
@@ -58,11 +59,13 @@ data class AiChatMessage(
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val database = VisionXDatabase.getDatabase(application)
+    private val cloudPrefs = application.getSharedPreferences("greencold_cloud_prefs", android.content.Context.MODE_PRIVATE)
     val repository = ColdStorageRepository(
         crateDao = database.crateDao(),
         sensorReadingDao = database.sensorReadingDao(),
         alertDao = database.alertDao(),
-        coroutineScope = viewModelScope
+        coroutineScope = viewModelScope,
+        firestoreDatabaseId = application.getString(com.example.R.string.firestore_database_id)
     )
 
     // Navigation and Current Destination
@@ -85,6 +88,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val outsideTemp: StateFlow<Double> = repository.outsideTemp
     val outsideHumidity: StateFlow<Double> = repository.outsideHumidity
     val gasStatus: StateFlow<String> = repository.gasStatus
+    val ch1GasPpm: StateFlow<Double> = repository.ch1GasPpm
+    val ch2GasPpm: StateFlow<Double> = repository.ch2GasPpm
     val airQuality: StateFlow<String> = repository.airQuality
     val powerData: StateFlow<PowerData> = repository.powerData
     val lastUpdatedTime: StateFlow<Long> = repository.lastUpdatedTime
@@ -97,6 +102,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val syncStatus: StateFlow<String> = repository.syncStatus
     val deviceConnected: StateFlow<Boolean> = repository.deviceConnected
     val raspberryPiHost: StateFlow<String> = repository.raspberryPiHost
+
+    val esp32GasLevel1: StateFlow<Double> = repository.esp32GasLevel1
+    val esp32GasLevel2: StateFlow<Double> = repository.esp32GasLevel2
+    val esp32Connected: StateFlow<Boolean> = repository.esp32Connected
+    val esp32LastUpdated: StateFlow<Long> = repository.esp32LastUpdated
+    val esp32StatusText: StateFlow<String> = repository.esp32StatusText
+    val esp32Sensor1Label: StateFlow<String> = repository.esp32Sensor1Label
+    val esp32Sensor2Label: StateFlow<String> = repository.esp32Sensor2Label
+    val esp32DetectedPaths: StateFlow<String> = repository.esp32DetectedPaths
+    val firebaseRtdbUrl: StateFlow<String> = repository.firebaseRtdbUrl
+
+    fun refreshEsp32Now() {
+        repository.refreshEsp32Now()
+    }
+
+    fun updateFirebaseRtdbUrl(newUrl: String) {
+        val clean = newUrl.trim().trimEnd('/')
+        if (clean.startsWith("https://")) {
+            cloudPrefs.edit().putString("firebase_rtdb_url", clean).apply()
+            repository.updateFirebaseRtdbUrl(clean)
+        }
+    }
 
     // Crates & Alerts
     val allCrates: StateFlow<List<Crate>> = repository.allCrates
@@ -118,6 +145,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val currentLocation = locationService.currentLocation
 
     init {
+        val savedRtdbUrl = cloudPrefs.getString("firebase_rtdb_url", null)
+        if (!savedRtdbUrl.isNullOrBlank() && savedRtdbUrl.startsWith("https://")) {
+            repository.updateFirebaseRtdbUrl(savedRtdbUrl)
+        }
         viewModelScope.launch {
             locationService.detectCurrentLocation()
         }

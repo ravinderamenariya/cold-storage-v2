@@ -103,8 +103,9 @@ dependencies {
   // implementation(libs.coil.compose)
   implementation(libs.converter.moshi)
   implementation(libs.firebase.ai)
-  // Firestore for cloud sync:
+  // Firestore and Realtime Database for cloud sync:
   implementation(libs.firebase.firestore)
+  implementation(libs.firebase.database)
 
   // Uncomment ALL FOUR of the following dependencies together to use Firebase Auth and Google
   // Sign-In via Credential Manager:

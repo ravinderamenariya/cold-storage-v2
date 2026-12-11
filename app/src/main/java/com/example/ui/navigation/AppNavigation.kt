@@ -70,6 +70,7 @@ import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.LiveMonitoringScreen
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.PiDatabaseGuideScreen
+import com.example.ui.screens.ECreateScreen
 import com.example.ui.screens.PredictionScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SolarPowerScreen
@@ -107,6 +108,8 @@ fun AppNavigation(
     val outsideTemp by viewModel.outsideTemp.collectAsState()
     val outsideHumidity by viewModel.outsideHumidity.collectAsState()
     val gasStatus by viewModel.gasStatus.collectAsState()
+    val ch1GasPpm by viewModel.ch1GasPpm.collectAsState()
+    val ch2GasPpm by viewModel.ch2GasPpm.collectAsState()
     val airQuality by viewModel.airQuality.collectAsState()
     val powerData by viewModel.powerData.collectAsState()
     val lastUpdatedTime by viewModel.lastUpdatedTime.collectAsState()
@@ -200,10 +203,16 @@ fun AppNavigation(
                         outsideTemp = outsideTemp,
                         outsideHumidity = outsideHumidity,
                         gasStatus = gasStatus,
+                        ch1GasPpm = ch1GasPpm,
+                        ch2GasPpm = ch2GasPpm,
                         airQuality = airQuality,
                         powerData = powerData,
                         coolingActive = coolingActive,
                         fansActive = fansActive,
+                        deviceConnected = deviceConnected,
+                        syncStatus = syncStatus,
+                        lastUpdatedTime = lastUpdatedTime,
+                        onRefreshPi = { viewModel.triggerSync() },
                         onToggleCooling = { viewModel.toggleCooling(it) },
                         onToggleFans = { viewModel.toggleFans(it) },
                         crates = crates,
@@ -372,14 +381,45 @@ fun AppNavigation(
                 }
 
                 AppDestination.PI_GUIDE -> {
+                    val firebaseRtdbUrl by viewModel.firebaseRtdbUrl.collectAsState()
                     PiDatabaseGuideScreen(
                         currentHost = rpiHost,
                         deviceConnected = deviceConnected,
                         isOnline = isOnline,
                         connectionMode = connectionMode,
+                        firebaseRtdbUrl = firebaseRtdbUrl,
                         onSetConnectionMode = { viewModel.setConnectionMode(it) },
                         onSaveHost = { viewModel.setRaspberryPiHost(it) },
                         onBack = { viewModel.navigateTo(AppDestination.SETTINGS) }
+                    )
+                }
+
+                AppDestination.E_CREATE -> {
+                    val esp32GasLevel1 by viewModel.esp32GasLevel1.collectAsState()
+                    val esp32GasLevel2 by viewModel.esp32GasLevel2.collectAsState()
+                    val esp32Connected by viewModel.esp32Connected.collectAsState()
+                    val esp32LastUpdated by viewModel.esp32LastUpdated.collectAsState()
+                    val esp32StatusText by viewModel.esp32StatusText.collectAsState()
+                    val esp32Sensor1Label by viewModel.esp32Sensor1Label.collectAsState()
+                    val esp32Sensor2Label by viewModel.esp32Sensor2Label.collectAsState()
+                    val esp32DetectedPaths by viewModel.esp32DetectedPaths.collectAsState()
+                    val firebaseRtdbUrl by viewModel.firebaseRtdbUrl.collectAsState()
+                    ECreateScreen(
+                        esp32GasLevel1 = esp32GasLevel1,
+                        esp32GasLevel2 = esp32GasLevel2,
+                        esp32Connected = esp32Connected,
+                        esp32LastUpdated = esp32LastUpdated,
+                        esp32StatusText = esp32StatusText,
+                        esp32Sensor1Label = esp32Sensor1Label,
+                        esp32Sensor2Label = esp32Sensor2Label,
+                        esp32DetectedPaths = esp32DetectedPaths,
+                        firebaseRtdbUrl = firebaseRtdbUrl,
+                        onRefreshEsp32 = { viewModel.refreshEsp32Now() },
+                        onUpdateFirebaseUrl = { viewModel.updateFirebaseRtdbUrl(it) },
+                        isOnline = isOnline,
+                        selectedLanguage = selectedLanguage,
+                        onLanguageClick = {},
+                        onProfileClick = { viewModel.navigateTo(AppDestination.SETTINGS) }
                     )
                 }
             }

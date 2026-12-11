@@ -82,6 +82,7 @@ fun PiDatabaseGuideScreen(
     deviceConnected: Boolean,
     isOnline: Boolean,
     connectionMode: ConnectionMode = ConnectionMode.CLOUD_SYNC,
+    firebaseRtdbUrl: String = "https://gen-lang-client-0457344020-default-rtdb.asia-southeast1.firebasedatabase.app",
     onSetConnectionMode: (ConnectionMode) -> Unit = {},
     onSaveHost: (String) -> Unit,
     onBack: () -> Unit,
@@ -321,7 +322,7 @@ fun PiDatabaseGuideScreen(
             when (selectedTab) {
                 0 -> {
                     // TAB 0: Global Firebase Cloud Live Sync Guide
-                    item { CloudSyncContent(connectionMode, onSetConnectionMode, deviceConnected) }
+                    item { CloudSyncContent(connectionMode, onSetConnectionMode, deviceConnected, firebaseRtdbUrl) }
                 }
                 1 -> {
                     // TAB 1: Complete TechFlow & End-to-End Pipeline
@@ -359,8 +360,10 @@ fun PiDatabaseGuideScreen(
 private fun CloudSyncContent(
     connectionMode: ConnectionMode,
     onSetConnectionMode: (ConnectionMode) -> Unit,
-    deviceConnected: Boolean
+    deviceConnected: Boolean,
+    firebaseRtdbUrl: String
 ) {
+    val cleanRtdbUrl = firebaseRtdbUrl.trimEnd('/')
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // Hero Overview Card
         Card(
@@ -481,78 +484,69 @@ private fun CloudSyncContent(
 
         GuideCard(
             stepNumber = "2",
-            title = "Run Cloud Script on Raspberry Pi (green_cold_cloud.py)",
-            description = "Save this script as 'green_cold_cloud.py' on your Pi and run it. It reads all your sensors (DHT11 x3, MQ-137, MQ-2, Relays, Servos, ST7735) and uploads directly to Google Firebase every 2.5 seconds:"
+            title = "Raspberry Pi 5 Cloud Script (green_cold_cloud.py)",
+            description = "Save and run this on your Raspberry Pi 5. It reads DHT11 x3, MQ-137, MQ-2, Fan Relays, and ST7735 display, then pushes live telemetry to /raspberry_pi.json every 2.5 seconds:"
         ) {
             CodeSnippet(
                 code = """
 # ==============================================================================
-# GREENCOLD / VISION X - Global Cloud Live Sync (green_cold_cloud.py)
+# GREENCOLD - Raspberry Pi 5 Firebase Realtime DB Sync (green_cold_cloud.py)
 # ==============================================================================
-# Uploads sensor telemetry directly to Google Firebase Firestore REST API.
-# Works from ANY internet connection (Wi-Fi, hotspot, Ethernet).
-# No port forwarding, no ngrok, no static IP required!
-#
-# Run on Raspberry Pi:
+# Run on Raspberry Pi 5:
 #   python3 green_cold_cloud.py
 # ==============================================================================
 
-import time, json, datetime
+import time, datetime
 import requests
 import board, digitalio, adafruit_dht
 from gpiozero import Servo
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 import adafruit_rgb_display.st7735 as st7735
 
-# --- FIREBASE FIRESTORE CLOUD CONFIGURATION ---
-PROJECT_ID = "gen-lang-client-0457344020"
-API_KEY = "AIzaSyDedYiNnZuqMZhdgDa5YLTfdF-I1wPc6nQ"
-
-FIRESTORE_TELEMETRY_URL = f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}/databases/(default)/documents/cold_storage/live_telemetry?key={API_KEY}"
-FIRESTORE_COMMANDS_URL = f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}/databases/(default)/documents/cold_storage/remote_commands?key={API_KEY}"
+# --- FIREBASE REALTIME DATABASE CONFIG ---
+FIREBASE_RTDB_URL = "$cleanRtdbUrl"
+PI_TELEMETRY_URL = f"{FIREBASE_RTDB_URL}/raspberry_pi.json"
+COMMANDS_URL = f"{FIREBASE_RTDB_URL}/remote_commands.json"
 
 # --- HARDWARE GPIO CONFIGURATION ---
 MQ_ACTIVE_LOW = True
 RELAY_ACTIVE_LOW = True
 
-# 1. DHT11 Temperature & Humidity Sensors
 dht_ch1 = adafruit_dht.DHT11(board.D17)      # GPIO17 - Chamber 1
 dht_ch2 = adafruit_dht.DHT11(board.D26)      # GPIO26 - Chamber 2
 dht_outside = adafruit_dht.DHT11(board.D22)  # GPIO22 - Ambient
 
-# 2. Gas Sensors
 mq137 = digitalio.DigitalInOut(board.D4)     # GPIO4 - Ammonia (CH1)
 mq137.direction = digitalio.Direction.INPUT
 mq2 = digitalio.DigitalInOut(board.D23)      # GPIO23 - Gas/Smoke (CH2)
 mq2.direction = digitalio.Direction.INPUT
 
-# 3. Fan Relays
 fan1 = digitalio.DigitalInOut(board.D19)     # GPIO19 - Fan 1
 fan2 = digitalio.DigitalInOut(board.D16)     # GPIO16 - Fan 2
 for relay in (fan1, fan2):
     relay.direction = digitalio.Direction.OUTPUT
-    relay.value = RELAY_ACTIVE_LOW          # Start OFF
+    relay.value = RELAY_ACTIVE_LOW
 
-# 4. Servos (Vents)
 try:
     servo1 = Servo(12, min_pulse_width=0.0005, max_pulse_width=0.0025)
     servo2 = Servo(13, min_pulse_width=0.0005, max_pulse_width=0.0025)
     servo1.value = 0.0
     servo2.value = 0.0
-except Exception as e:
+except Exception:
     servo1, servo2 = None, None
 
-# 5. ST7735 SPI Display
 try:
     spi = board.SPI()
-    cs_pin = digitalio.DigitalInOut(board.D6)
-    dc_pin = digitalio.DigitalInOut(board.D5)
-    rst_pin = digitalio.DigitalInOut(board.D25)
-    display = st7735.ST7735R(spi, cs=cs_pin, dc=dc_pin, rst=rst_pin, baudrate=24000000, width=128, height=160)
+    display = st7735.ST7735R(
+        spi,
+        cs=digitalio.DigitalInOut(board.D6),
+        dc=digitalio.DigitalInOut(board.D5),
+        rst=digitalio.DigitalInOut(board.D25),
+        baudrate=24000000, width=128, height=160
+    )
 except Exception:
     display = None
 
-# Current states
 current_ch1 = {"temp": 12.0, "hum": 65.0, "gas_ppm": 12.0}
 current_ch2 = {"temp": 4.0, "hum": 60.0, "gas_ppm": 15.0}
 current_out = {"temp": 28.0, "hum": 55.0}
@@ -585,105 +579,69 @@ def update_st7735_display():
         draw.text((8, 62), f"OUT: {current_out['temp']}C  {current_out['hum']}%", fill=(200, 200, 200))
         draw.text((8, 84), f"FAN 1: {'ON' if fan1_state else 'OFF'}", fill=(0, 255, 128) if fan1_state else (255, 100, 100))
         draw.text((8, 102), f"FAN 2: {'ON' if fan2_state else 'OFF'}", fill=(0, 255, 128) if fan2_state else (255, 100, 100))
-        draw.text((8, 130), "CLOUD: SYNCED", fill=(0, 200, 255))
+        draw.text((8, 130), "RTDB: LIVE", fill=(0, 200, 255))
         display.image(img)
     except Exception:
         pass
 
 def sync_to_firebase_cloud():
     global fan1_state, fan2_state, cooling_state
-    now_ms = int(time.time() * 1000)
-
-    # 1. Prepare Telemetry Payload for Firestore REST
     payload = {
-        "fields": {
-            "ch1_temp": {"doubleValue": current_ch1["temp"]},
-            "ch1_humidity": {"doubleValue": current_ch1["hum"]},
-            "ch1_gas_ppm": {"doubleValue": current_ch1["gas_ppm"]},
-            "ch2_temp": {"doubleValue": current_ch2["temp"]},
-            "ch2_humidity": {"doubleValue": current_ch2["hum"]},
-            "ch2_gas_ppm": {"doubleValue": current_ch2["gas_ppm"]},
-            "ambient_temp": {"doubleValue": current_out["temp"]},
-            "ambient_humidity": {"doubleValue": current_out["hum"]},
-            "fan1_state": {"booleanValue": fan1_state},
-            "fan2_state": {"booleanValue": fan2_state},
-            "cooling_active": {"booleanValue": cooling_state},
-            "source": {"stringValue": "Raspberry Pi 5 (Global Cloud)"},
-            "updated_at": {"integerValue": str(now_ms)}
-        }
+        "ch1_temp": current_ch1["temp"],
+        "ch1_humidity": current_ch1["hum"],
+        "ch1_gas_ppm": current_ch1["gas_ppm"],
+        "ch2_temp": current_ch2["temp"],
+        "ch2_humidity": current_ch2["hum"],
+        "ch2_gas_ppm": current_ch2["gas_ppm"],
+        "ambient_temp": current_out["temp"],
+        "ambient_humidity": current_out["hum"],
+        "fan1_state": fan1_state,
+        "fan2_state": fan2_state,
+        "cooling_active": cooling_state,
+        "updated_at": int(time.time() * 1000)
     }
 
     try:
-        # Upload live telemetry to Firestore
-        res = requests.patch(FIRESTORE_TELEMETRY_URL, json=payload, timeout=4)
+        res = requests.patch(PI_TELEMETRY_URL, json=payload, timeout=4)
         if res.status_code in (200, 201):
-            print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] CLOUD SYNC OK -> CH1: {current_ch1['temp']}C | CH2: {current_ch2['temp']}C | OUT: {current_out['temp']}C")
+            print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] PI LIVE -> CH1:{current_ch1['temp']}C CH2:{current_ch2['temp']}C")
         else:
-            print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Cloud status {res.status_code}: {res.text[:80]}")
+            print(f"RTDB Error {res.status_code}: {res.text[:80]}")
     except Exception as e:
-        print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Cloud network warning: {e}")
+        print(f"Network warning: {e}")
 
-    # 2. Check for remote commands from the mobile app
     try:
-        cmd_res = requests.get(FIRESTORE_COMMANDS_URL, timeout=3)
-        if cmd_res.status_code == 200:
-            doc = cmd_res.json()
-            fields = doc.get("fields", {})
-            if "cooling_active" in fields:
-                new_cooling = fields["cooling_active"].get("booleanValue", cooling_state)
-                if new_cooling != cooling_state:
-                    cooling_state = new_cooling
-                    print(f"-> Remote Command: Cooling = {cooling_state}")
-            if "fan1_state" in fields:
-                new_fan1 = fields["fan1_state"].get("booleanValue", fan1_state)
-                if new_fan1 != fan1_state:
-                    fan1_state = new_fan1
-                    set_fan(fan1, fan1_state)
-                    print(f"-> Remote Command: Fan 1 = {fan1_state}")
-            if "fan2_state" in fields:
-                new_fan2 = fields["fan2_state"].get("booleanValue", fan2_state)
-                if new_fan2 != fan2_state:
-                    fan2_state = new_fan2
-                    set_fan(fan2, fan2_state)
-                    print(f"-> Remote Command: Fan 2 = {fan2_state}")
+        cmd_res = requests.get(COMMANDS_URL, timeout=3)
+        if cmd_res.status_code == 200 and cmd_res.json():
+            cmd = cmd_res.json()
+            if "cooling_active" in cmd:
+                cooling_state = bool(cmd["cooling_active"])
+            if "fan1_state" in cmd and bool(cmd["fan1_state"]) != fan1_state:
+                fan1_state = bool(cmd["fan1_state"])
+                set_fan(fan1, fan1_state)
+            if "fan2_state" in cmd and bool(cmd["fan2_state"]) != fan2_state:
+                fan2_state = bool(cmd["fan2_state"])
+                set_fan(fan2, fan2_state)
     except Exception:
         pass
 
-print("=========================================================")
-print("  GREENCOLD - Raspberry Pi 5 Cloud Live Sync Active")
-print(f"  Project ID: {PROJECT_ID}")
-print("  Streaming to Firebase Firestore collection: cold_storage")
-print("=========================================================")
-
-# Main loop
+print("GREENCOLD Raspberry Pi 5 -> Firebase RTDB Live Sync Started")
 while True:
-    # Read physical sensors
-    c1_t, c1_h = read_dht(dht_ch1, current_ch1)
-    c2_t, c2_h = read_dht(dht_ch2, current_ch2)
-    out_t, out_h = read_dht(dht_outside, current_out)
+    current_ch1["temp"], current_ch1["hum"] = read_dht(dht_ch1, current_ch1)
+    current_ch2["temp"], current_ch2["hum"] = read_dht(dht_ch2, current_ch2)
+    current_out["temp"], current_out["hum"] = read_dht(dht_outside, current_out)
 
-    current_ch1["temp"], current_ch1["hum"] = c1_t, c1_h
-    current_ch2["temp"], current_ch2["hum"] = c2_t, c2_h
-    current_out["temp"], current_out["hum"] = out_t, out_h
-
-    # Gas sensors
     mq137_trig = (mq137.value != MQ_ACTIVE_LOW)
     mq2_trig = (mq2.value != MQ_ACTIVE_LOW)
     current_ch1["gas_ppm"] = 85.0 if mq137_trig else 12.0
     current_ch2["gas_ppm"] = 90.0 if mq2_trig else 15.0
 
-    # Safety Automation: Auto turn on fan if gas is detected
     if mq137_trig and not fan1_state:
         fan1_state = True
         set_fan(fan1, True)
-        print("Safety Auto-Ventilation: MQ-137 Gas detected -> Fan 1 ON")
 
-    # Update TFT display
     update_st7735_display()
-
-    # Upload to Cloud
     sync_to_firebase_cloud()
-
     time.sleep(2.5)
                 """.trimIndent()
             )
@@ -691,6 +649,52 @@ while True:
 
         GuideCard(
             stepNumber = "3",
+            title = "ESP32 Dual MQ Sensors Code (e-create Tab)",
+            description = "Flash this Arduino sketch to your ESP32 with MQ Sensor 1 (GPIO 34) and MQ Sensor 2 (GPIO 35). Values > 250 automatically trigger Red Alert in the app's e-create tab:"
+        ) {
+            CodeSnippet(
+                code = """
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+const char* FIREBASE_URL = "$cleanRtdbUrl/esp32.json";
+
+const int MQ1_PIN = 34; // Analog pin for MQ Sensor 1
+const int MQ2_PIN = 35; // Analog pin for MQ Sensor 2
+
+void setup() {
+  Serial.begin(115200);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi Connected!");
+}
+
+void loop() {
+  if (WiFi.status() == WL_CONNECTED) {
+    int mq1 = map(analogRead(MQ1_PIN), 0, 4095, 0, 500);
+    int mq2 = map(analogRead(MQ2_PIN), 0, 4095, 0, 500);
+
+    HTTPClient http;
+    http.begin(FIREBASE_URL);
+    http.addHeader("Content-Type", "application/json");
+    String payload = "{\"mq1_gas\":" + String(mq1) + ",\"mq2_gas\":" + String(mq2) + "}";
+    int code = http.PATCH(payload);
+    Serial.printf("Sent -> MQ1:%d MQ2:%d (HTTP %d)\n", mq1, mq2, code);
+    http.end();
+  }
+  delay(2000);
+}
+                """.trimIndent()
+            )
+        }
+
+        GuideCard(
+            stepNumber = "4",
             title = "Worldwide Access Links",
             description = "Once the Python script is running on the Pi, anyone can access your live telemetry using these methods:"
         ) {

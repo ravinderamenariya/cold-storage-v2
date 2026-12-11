@@ -26,6 +26,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -40,6 +41,14 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.AlertItem
 import com.example.data.model.AlertSeverity
 import com.example.ui.theme.VxTheme
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.runtime.getValue
+
 
 /**
  * Format relative time (e.g. 2 hours ago).
@@ -201,3 +210,120 @@ private data class AlertVisuals(
     val borderColor: Color,
     val icon: ImageVector
 )
+
+/**
+ * Prominent Spoilage Risk Alert Banner with pulsing urgency animation.
+ */
+@Composable
+fun SpoilageRiskAlertBanner(
+    chamber1Temp: Double,
+    chamber2Temp: Double,
+    gasStatus: String,
+    onTriggerVentilation: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val infiniteTransition = androidx.compose.animation.core.rememberInfiniteTransition(label = "spoilage_pulse")
+    val alpha by infiniteTransition.animateFloat(
+        initialValue = 0.6f,
+        targetValue = 1f,
+        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+            animation = androidx.compose.animation.core.tween(600, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+            repeatMode = androidx.compose.animation.core.RepeatMode.Reverse
+        ),
+        label = "alpha_pulse"
+    )
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .testTag("spoilage_risk_banner"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = VxTheme.surfaceDanger),
+        border = BorderStroke(2.dp, VxTheme.errorRed.copy(alpha = alpha)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(VxTheme.errorRed),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "Spoilage Warning",
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = "🚨 Produce Spoilage Risk Alert!",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = VxTheme.errorRed
+                        )
+                        Text(
+                            text = if (chamber1Temp > 8.0) "Chamber 1 Temp High: ${chamber1Temp}°C (>8°C limit)"
+                                   else if (chamber2Temp > 8.0) "Chamber 2 Temp High: ${chamber2Temp}°C (>8°C limit)"
+                                   else "Ammonia / Gas Elevated: $gasStatus",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "⚠️ Immediate action required! High temperature or gas levels accelerate fruit rotting and microbial decay. Turn on high-speed exhaust and open ventilation flaps.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    onClick = onTriggerVentilation,
+                    shape = RoundedCornerShape(8.dp),
+                    color = VxTheme.errorRed,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "💨 Open Vents & Boost Fans",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
